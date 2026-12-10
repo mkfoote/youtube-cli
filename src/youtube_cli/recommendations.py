@@ -5,24 +5,39 @@ import os
 import re
 import sys
 import time
+from collections import Counter
+from functools import lru_cache
+from http.client import HTTPException
+from itertools import zip_longest
+from threading import Lock
 from typing import Any, Callable, Iterable
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from .config import lastfm_api_key
 from .models import MusicMetadata, RecommendationProvider, RecommendedSong, Track
-from .text import infer_artist_from_title, normalize_song_text, normalize_title_key
+from .text import infer_artist_from_title, normalize_song_text, normalize_title_key, strip_metadata_noise
 
 METADATA_ENRICH_LIMIT = 16
+JsonData = dict[str, Any] | list[Any]
+RequestParams = dict[str, str | int | float]
+JsonFetcher = Callable[[str, RequestParams], JsonData]
+_musicbrainz_lock = Lock()
+_last_musicbrainz_request = 0.0
 
 
-def fetch_json(base_url: str, params: dict[str, str | int | float]) -> dict[str, Any]:
+def fetch_json(base_url: str, params: RequestParams) -> JsonData:
+    global _last_musicbrainz_request
+    if base_url.startswith("https://musicbrainz.org/"):
+        with _musicbrainz_lock:
+            delay = 1.0 - (time.monotonic() - _last_musicbrainz_request)
+            if delay > 0:
+                time.sleep(delay)
+            _last_musicbrainz_request = time.monotonic()
     url = f"{base_url}?{urlencode(params)}"
-    request = Request(url, headers={"User-Agent": "youtube-cli/0.1"})
-    with urlopen(request, timeout=10) as response:
-        payload = response.read().decode("utf-8")
-    data = json.loads(payload)
-    return data if isinstance(data, dict) else {}
+    request = Request(url, headers={"User-Agent": "youtube-cli/0.1 (https://github.com/mkfoote/youtube-cli)"})
+    with urlopen(request, timeout=5) as response:
+        data = json.load(response)
+    return data if isinstance(data, (dict, list)) else {}
 
 
 def seed_artist_title(seed: Track) -> tuple[str | None, str]:
@@ -47,133 +62,160 @@ def dedupe_recommendations(songs: Iterable[RecommendedSong], *, limit: int) -> l
     return result
 
 
-class LastFmRecommendationProvider:
-    API_URL = "https://ws.audioscrobbler.com/2.0/"
+class ListenBrainzRecommendationProvider:
+    CATALOG_URL = "https://labs.api.listenbrainz.org/acr-lookup/json"
+    SIMILAR_URL = "https://labs.api.listenbrainz.org/similar-recordings/json"
+    ARTIST_SEARCH_URL = "https://musicbrainz.org/ws/2/artist/"
+    RADIO_URL = "https://api.listenbrainz.org/1/lb-radio/artist"
+    METADATA_URL = "https://api.listenbrainz.org/1/metadata/recording/"
+    SIMILARITY_ALGORITHM = (
+        "session_based_days_7500_session_300_contribution_5_threshold_15_limit_50_skip_30"
+        "_top_n_listeners_1000"
+    )
 
-    def __init__(
-        self,
-        api_key: str,
-        *,
-        fetcher: JsonFetcher = fetch_json,
-        verbose: bool = False,
-    ) -> None:
-        self.api_key = api_key
-        self.fetcher = fetcher
+    def __init__(self, *, fetcher: JsonFetcher = fetch_json, verbose: bool = False) -> None:
         self.verbose = verbose
+        # URL and parameter pairs form a cache key without changing the fetcher's interface.
+        self._fetch = lru_cache(maxsize=128)(lambda url, params: fetcher(url, dict(params)))
 
     def recommendations(self, seed: Track, *, limit: int) -> list[RecommendedSong]:
         artist, title = seed_artist_title(seed)
-        if not artist or not title:
+        if not artist or not title or limit <= 0:
             return []
 
-        songs: list[RecommendedSong] = []
-        songs.extend(self._similar_tracks(artist, title, limit=limit))
-        similar_artists = self._similar_artists(artist, limit=6)
-        for artist_name, artist_score in similar_artists:
-            songs.extend(
-                self._artist_top_tracks(
-                    artist_name,
-                    limit=4,
-                    score_scale=max(0.2, artist_score),
+        # YouTube may supply both an artist field and a video title prefixed by it.
+        title_artist, title_without_artist = infer_artist_from_title(title)
+        if title_artist and catalog_key(title_artist) == catalog_key(artist):
+            title = title_without_artist
+
+        recording_id, artist_id = self._lookup_seed(artist, title)
+        similar = self._similar_tracks(recording_id) if recording_id else []
+        seed_key = RecommendedSong(artist, title, "", 0).key
+        songs = self._rank(similar, seed_key=seed_key, source="listenbrainz-track", base_score=100)
+        if len(songs) < min(limit, 6):
+            artist_id = artist_id or self._find_artist(artist)
+            if artist_id:
+                songs.extend(
+                    self._rank(
+                        self._artist_radio(artist_id),
+                        seed_key=seed_key,
+                        source="listenbrainz-radio",
+                        base_score=min((song.score for song in songs), default=100) - 1,
+                    )
                 )
-            )
         return dedupe_recommendations(songs, limit=limit)
 
-    def _request(self, method: str, **params: str | int | float) -> dict[str, Any]:
-        request_params: dict[str, str | int | float] = {
-            "method": method,
-            "api_key": self.api_key,
-            "format": "json",
-        }
-        request_params.update(params)
+    def _request(self, url: str, **params: str | int | float) -> JsonData:
         try:
-            return self.fetcher(self.API_URL, request_params)
-        except Exception as exc:
+            return self._fetch(url, tuple(params.items()))
+        except (HTTPException, OSError, ValueError) as exc:
             if self.verbose:
-                print(f"Last.fm request failed method={method}: {exc}", file=sys.stderr)
+                print(f"Recommendation lookup failed at {url}: {exc}", file=sys.stderr)
             return {}
 
-    def _similar_tracks(self, artist: str, title: str, *, limit: int) -> list[RecommendedSong]:
-        data = self._request(
-            "track.getsimilar",
-            artist=artist,
-            track=title,
-            autocorrect=1,
-            limit=limit,
-        )
-        tracks = data.get("similartracks", {}).get("track", [])
-        if isinstance(tracks, dict):
-            tracks = [tracks]
-        result: list[RecommendedSong] = []
-        for index, item in enumerate(tracks if isinstance(tracks, list) else []):
-            song = self._song_from_lastfm_track(item, source="lastfm-track", base_score=100 - index)
-            if song:
-                result.append(song)
-        return result
+    def _lookup_seed(self, artist: str, title: str) -> tuple[str | None, str | None]:
+        # Preserve titles containing meaningful parentheses, then try the title without video tags.
+        for candidate in dict.fromkeys((title, strip_metadata_noise(title))):
+            if not candidate:
+                continue
+            rows = self._request(self.CATALOG_URL, artist_credit_name=artist, recording_name=candidate)
+            for row in json_rows(rows):
+                recording_id = mbid(row.get("recording_mbid"))
+                if recording_id:
+                    artists = row.get("artist_mbids")
+                    artist_id = mbid(artists[0]) if isinstance(artists, list) and artists else None
+                    return recording_id, artist_id
+        return None, None
 
-    def _similar_artists(self, artist: str, *, limit: int) -> list[tuple[str, float]]:
-        data = self._request("artist.getsimilar", artist=artist, autocorrect=1, limit=limit)
-        artists = data.get("similarartists", {}).get("artist", [])
-        if isinstance(artists, dict):
-            artists = [artists]
-        result: list[tuple[str, float]] = []
-        for item in artists if isinstance(artists, list) else []:
+    def _find_artist(self, artist: str) -> str | None:
+        escaped = artist.replace("\\", "\\\\").replace('"', '\\"')
+        data = self._request(self.ARTIST_SEARCH_URL, query=f'artist:"{escaped}"', fmt="json", limit=8)
+        if not isinstance(data, dict):
+            return None
+        for row in json_rows(data.get("artists")):
+            if catalog_key(row.get("name")) == catalog_key(artist):
+                return mbid(row.get("id"))
+        return None
+
+    def _similar_tracks(self, recording_id: str) -> list[tuple[str, str]]:
+        rows = self._request(self.SIMILAR_URL, recording_mbids=recording_id, algorithm=self.SIMILARITY_ALGORITHM)
+        return [
+            (text(row.get("artist_credit_name")), text(row.get("recording_name")))
+            for row in json_rows(rows)
+            if mbid(row.get("recording_mbid")) != recording_id
+        ]
+
+    def _artist_radio(self, artist_id: str) -> list[tuple[str, str]]:
+        groups = self._request(
+            f"{self.RADIO_URL}/{artist_id}",
+            mode="easy",
+            max_similar_artists=6,
+            max_recordings_per_artist=4,
+            pop_begin=50,
+            pop_end=100,
+        )
+        if not isinstance(groups, dict):
+            return []
+        # Interleave artists before requesting one batch of recording titles and credits.
+        artist_tracks = [json_rows(rows) for rows in groups.values()]
+        recording_ids = dict.fromkeys(
+            recording_id
+            for group in zip_longest(*artist_tracks)
+            for row in group
+            if row is not None and (recording_id := mbid(row.get("recording_mbid")))
+        )
+        if not recording_ids:
+            return []
+        metadata = self._request(self.METADATA_URL, recording_mbids=",".join(recording_ids), inc="artist")
+        if not isinstance(metadata, dict):
+            return []
+        tracks: list[tuple[str, str]] = []
+        for recording_id in recording_ids:
+            item = metadata.get(recording_id)
             if not isinstance(item, dict):
                 continue
-            name = item.get("name")
-            if not isinstance(name, str) or not name.strip():
-                continue
-            result.append((name.strip(), parse_float(item.get("match"), default=0.5)))
-        return result
+            credit, recording = item.get("artist"), item.get("recording")
+            if isinstance(credit, dict) and isinstance(recording, dict):
+                tracks.append((text(credit.get("name")), text(recording.get("name"))))
+        return tracks
 
-    def _artist_top_tracks(
-        self,
-        artist: str,
-        *,
-        limit: int,
-        score_scale: float,
+    @staticmethod
+    def _rank(
+        tracks: list[tuple[str, str]], *, seed_key: str, source: str, base_score: float,
     ) -> list[RecommendedSong]:
-        data = self._request("artist.gettoptracks", artist=artist, autocorrect=1, limit=limit)
-        tracks = data.get("toptracks", {}).get("track", [])
-        if isinstance(tracks, dict):
-            tracks = [tracks]
-        result: list[RecommendedSong] = []
-        for index, item in enumerate(tracks if isinstance(tracks, list) else []):
-            song = self._song_from_lastfm_track(
-                item,
-                source="lastfm-artist",
-                base_score=(72 - index) * score_scale,
-                fallback_artist=artist,
-            )
-            if song:
-                result.append(song)
-        return result
+        seen = {seed_key}
+        artist_counts: Counter[str] = Counter()
+        songs: list[RecommendedSong] = []
+        for artist, title in tracks:
+            if not artist or not title:
+                continue
+            artist_key = catalog_key(artist)
+            score = base_score - len(songs) - 6 * artist_counts[artist_key]
+            song = RecommendedSong(artist, title, source, score)
+            if song.key in seen:
+                continue
+            seen.add(song.key)
+            artist_counts[artist_key] += 1
+            songs.append(song)
+        return songs
 
-    def _song_from_lastfm_track(
-        self,
-        item: Any,
-        *,
-        source: str,
-        base_score: float,
-        fallback_artist: str | None = None,
-    ) -> RecommendedSong | None:
-        if not isinstance(item, dict):
-            return None
-        title = item.get("name")
-        artist = item.get("artist")
-        if isinstance(artist, dict):
-            artist = artist.get("name")
-        if not isinstance(artist, str) or not artist.strip():
-            artist = fallback_artist
-        if not isinstance(title, str) or not title.strip() or not artist:
-            return None
-        match_score = parse_float(item.get("match"), default=1.0)
-        return RecommendedSong(
-            artist=artist.strip(),
-            title=title.strip(),
-            source=source,
-            score=base_score + match_score,
-        )
+
+def json_rows(value: Any) -> list[dict[str, Any]]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def catalog_key(value: Any) -> str:
+    return "".join(char for char in text(value).casefold() if char.isalnum())
+
+
+def mbid(value: Any) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value):
+        return value
+    return None
 
 
 class MusicBrainzEnricher:
@@ -184,13 +226,10 @@ class MusicBrainzEnricher:
         *,
         fetcher: JsonFetcher = fetch_json,
         verbose: bool = False,
-        pause_seconds: float = 1.0,
     ) -> None:
         self.fetcher = fetcher
         self.verbose = verbose
-        self.pause_seconds = pause_seconds
         self.cache: dict[tuple[str, str], MusicMetadata] = {}
-        self.last_request_at = 0.0
 
     def enrich(self, seed: Track, songs: list[RecommendedSong]) -> list[RecommendedSong]:
         seed_artist, seed_title = seed_artist_title(seed)
@@ -231,7 +270,6 @@ class MusicBrainzEnricher:
         key = (normalize_song_text(artist), normalize_title_key(title, artist))
         if key in self.cache:
             return self.cache[key]
-        self._rate_limit()
         query = f'recording:"{title}" AND artist:"{artist}"'
         try:
             data = self.fetcher(
@@ -243,17 +281,9 @@ class MusicBrainzEnricher:
                 print(f"MusicBrainz lookup failed artist={artist!r} title={title!r}: {exc}", file=sys.stderr)
             metadata = MusicMetadata()
         else:
-            metadata = parse_musicbrainz_recording_metadata(data)
+            metadata = parse_musicbrainz_recording_metadata(data) if isinstance(data, dict) else MusicMetadata()
         self.cache[key] = metadata
         return metadata
-
-    def _rate_limit(self) -> None:
-        if self.pause_seconds <= 0:
-            return
-        elapsed = time.monotonic() - self.last_request_at
-        if elapsed < self.pause_seconds:
-            time.sleep(self.pause_seconds - elapsed)
-        self.last_request_at = time.monotonic()
 
 
 def parse_musicbrainz_recording_metadata(data: dict[str, Any]) -> MusicMetadata:
@@ -288,37 +318,25 @@ def parse_year(value: Any) -> int | None:
     return year if 1800 <= year <= 2100 else None
 
 
-def parse_float(value: Any, *, default: float) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+def enabled_recommenders() -> set[str]:
+    enabled = {
+        item.strip().lower()
+        for item in os.environ.get("YOUTUBE_CLI_RECOMMENDER", "listenbrainz,youtube").split(",")
+        if item.strip()
+    }
+    if "lastfm" in enabled:
+        enabled.remove("lastfm")
+        enabled.add("listenbrainz")
+    return enabled
 
 
 def build_recommendation_providers(*, verbose: bool) -> list[RecommendationProvider]:
-    enabled = {
-        item.strip().lower()
-        for item in os.environ.get("YOUTUBE_CLI_RECOMMENDER", "lastfm,youtube").split(",")
-        if item.strip()
-    }
-    providers: list[RecommendationProvider] = []
-    api_key = lastfm_api_key()
-    if "lastfm" in enabled and api_key:
-        providers.append(LastFmRecommendationProvider(api_key, verbose=verbose))
-    elif verbose and "lastfm" in enabled:
-        print(
-            "Last.fm recommender disabled: run 'youtube-cli config' or set LASTFM_API_KEY.",
-            file=sys.stderr,
-        )
-    return providers
+    if "listenbrainz" in enabled_recommenders():
+        return [ListenBrainzRecommendationProvider(verbose=verbose)]
+    return []
 
 
 def build_metadata_enricher(*, verbose: bool) -> MusicBrainzEnricher | None:
-    enabled = {
-        item.strip().lower()
-        for item in os.environ.get("YOUTUBE_CLI_RECOMMENDER", "lastfm,youtube").split(",")
-        if item.strip()
-    }
-    if "musicbrainz" not in enabled:
+    if "musicbrainz" not in enabled_recommenders():
         return None
     return MusicBrainzEnricher(verbose=verbose)

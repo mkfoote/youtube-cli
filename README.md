@@ -67,37 +67,29 @@ youtube-cli --player mpv  # use specific player
 youtube-cli --max-songs 25  # stop playing after the number of songs is reached
 ```
 
-To get better recommendations in the queue, get a free
-[Last.fm API key](https://www.last.fm/api), then save it once:
+By default, the queue gets song suggestions from [ListenBrainz](https://listenbrainz.org/)
+using the current song's artist and title. It looks for tracks people listen to
+together, spreads out repeat artists, and uses artist radio when song matches
+are sparse. Playback and fallback suggestions come from YouTube. ListenBrainz
+recommendations require no account or API key.
+
+Use `youtube-cli config show` to see the active recommendation setting. To use
+only YouTube suggestions, set:
 
 ```sh
-youtube-cli config
+export YOUTUBE_CLI_RECOMMENDER="youtube"
 ```
 
-The prompt hides the key while you type it. It is stored in
-`~/.config/youtube-cli/config.ini` with user-only permissions. If
-`XDG_CONFIG_HOME` is set, that directory is used instead. To inspect the status
-without displaying the key, or remove the saved key, run:
-
-```sh
-youtube-cli config show
-youtube-cli config clear
-```
-
-`LASTFM_API_KEY` is still supported and takes precedence over the saved value,
-which is useful for temporary overrides. With a key configured, the queue asks
-Last.fm for similar tracks and top tracks from similar artists, then resolves
-those songs through YouTube for playback. If Last.fm is unavailable or returns
-nothing playable, the app falls back to the built-in YouTube related/search
-queue.
+Existing `lastfm` entries in `YOUTUBE_CLI_RECOMMENDER` select ListenBrainz. You
+can remove an old saved Last.fm key with `youtube-cli config clear`.
 
 Optional MusicBrainz era/tag enrichment can be enabled with:
 
 ```sh
-export YOUTUBE_CLI_RECOMMENDER="lastfm,musicbrainz,youtube"
+export YOUTUBE_CLI_RECOMMENDER="listenbrainz,musicbrainz,youtube"
 ```
 
-MusicBrainz enrichment reorders the front of the Last.fm candidate list toward
+MusicBrainz enrichment reorders the front of the ListenBrainz candidate list toward
 recordings with nearby release years and overlapping tags. It is off by default
 because MusicBrainz is rate-limited and can slow background queue fills.
 

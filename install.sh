@@ -29,4 +29,3 @@ case ":$PATH:" in
         echo "  export PATH=\"$bin_dir:\$PATH\""
         ;;
 esac
-echo "Next, run: youtube-cli config"

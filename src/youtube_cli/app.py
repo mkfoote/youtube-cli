@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import curses
-import getpass
 import os
 import signal
 import subprocess
@@ -11,19 +10,14 @@ import time
 import sys
 from collections.abc import Iterator
 
-from .config import (
-    clear_lastfm_api_key,
-    config_path,
-    lastfm_api_key_source,
-    save_lastfm_api_key,
-)
+from .config import clear_lastfm_api_key, config_path
 from .models import MixCandidate, PlaybackResult, RecommendedSong, Track
 from .playback import pause_process, resume_process, stop_process
 from .prefetch import MixPrefetcher
 from .queue_state import PlaylistState
 from .recommendations import (
-    LastFmRecommendationProvider,
     MusicBrainzEnricher,
+    enabled_recommenders,
     parse_musicbrainz_recording_metadata,
 )
 from .search import SearchController
@@ -54,14 +48,14 @@ def build_parser() -> argparse.ArgumentParser:
 def build_config_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="youtube-cli config",
-        description="Store or inspect youtube-cli user configuration.",
+        description="Show recommendation settings or clear a legacy Last.fm key.",
     )
     parser.add_argument(
         "action",
         nargs="?",
         choices=("set", "show", "clear"),
-        default="set",
-        help="set (default), show, or clear the saved Last.fm API key",
+        default="show",
+        help="show recommendation settings or clear the legacy Last.fm API key",
     )
     return parser
 
@@ -93,31 +87,19 @@ def main(argv: list[str] | None = None) -> int:
 
 def run_config_command(argv: list[str]) -> int:
     args = build_config_parser().parse_args(argv)
-    path = config_path()
-    if args.action == "show":
-        source = lastfm_api_key_source()
-        status = f"configured via {source}" if source else "not configured"
-        print(f"Configuration file: {path}")
-        print(f"Last.fm API key: {status}")
-        return 0
-
     if args.action == "clear":
+        path = config_path()
         if clear_lastfm_api_key(path):
             print(f"Removed the saved Last.fm API key from {path}")
         else:
             print(f"No saved Last.fm API key was found in {path}")
-        if os.environ.get("LASTFM_API_KEY", "").strip():
-            print("LASTFM_API_KEY is still set in the environment and takes precedence.")
         return 0
 
-    api_key = getpass.getpass("Last.fm API key (input hidden): ").strip()
-    if not api_key:
-        print("No API key entered; configuration was not changed.", file=sys.stderr)
-        return 2
-    destination = save_lastfm_api_key(api_key, path)
-    print(f"Saved the Last.fm API key to {destination}")
-    if os.environ.get("LASTFM_API_KEY", "").strip():
-        print("LASTFM_API_KEY is currently set in the environment and takes precedence.")
+    if "listenbrainz" in enabled_recommenders():
+        print("Recommendations: ListenBrainz with YouTube fallback")
+    else:
+        print("Recommendations: YouTube only")
+    print("No API key is needed.")
     return 0
 
 

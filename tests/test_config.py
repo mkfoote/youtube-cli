@@ -11,11 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from youtube_cli.config import (
     clear_lastfm_api_key,
     config_path,
-    lastfm_api_key,
-    lastfm_api_key_source,
-    save_lastfm_api_key,
+    load_config,
 )
-from youtube_cli.recommendations import build_recommendation_providers
+from youtube_cli.recommendations import ListenBrainzRecommendationProvider, build_recommendation_providers
 
 
 class ConfigTests(unittest.TestCase):
@@ -34,46 +32,28 @@ class ConfigTests(unittest.TestCase):
 
         self.assertEqual(path, Path("/tmp/custom.ini"))
 
-    def test_saved_key_can_be_loaded_and_cleared(self) -> None:
+    def test_legacy_key_can_be_cleared_without_removing_other_settings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.ini"
-            env = {"YOUTUBE_CLI_CONFIG_FILE": str(path)}
+            path.write_text("[lastfm]\napi_key = saved-key\n\n[other]\nexample = 100%\n")
 
-            save_lastfm_api_key(" saved-key ", path)
-
-            self.assertEqual(lastfm_api_key(env), "saved-key")
-            self.assertEqual(lastfm_api_key_source(env), "config file")
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertTrue(clear_lastfm_api_key(path))
-            self.assertEqual(lastfm_api_key(env), "")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            config = load_config(path)
+            self.assertFalse(config.has_section("lastfm"))
+            self.assertEqual(config.get("other", "example"), "100%")
             self.assertFalse(clear_lastfm_api_key(path))
 
-    def test_environment_key_takes_precedence(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.ini"
-            save_lastfm_api_key("saved-key", path)
-            env = {
-                "YOUTUBE_CLI_CONFIG_FILE": str(path),
-                "LASTFM_API_KEY": "environment-key",
-            }
-
-            self.assertEqual(lastfm_api_key(env), "environment-key")
-            self.assertEqual(lastfm_api_key_source(env), "environment")
-
-    def test_recommender_uses_saved_key(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.ini"
-            save_lastfm_api_key("saved-key", path)
-            env = {
-                "YOUTUBE_CLI_CONFIG_FILE": str(path),
-                "YOUTUBE_CLI_RECOMMENDER": "lastfm",
-            }
-
-            with patch.dict(os.environ, env, clear=True):
+    def test_listenbrainz_is_default_and_replaces_legacy_setting(self) -> None:
+        for env in ({}, {"YOUTUBE_CLI_RECOMMENDER": "lastfm,youtube", "LASTFM_API_KEY": "obsolete"}):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
                 providers = build_recommendation_providers(verbose=False)
+                self.assertEqual(len(providers), 1)
+                self.assertIsInstance(providers[0], ListenBrainzRecommendationProvider)
 
-            self.assertEqual(len(providers), 1)
-            self.assertEqual(providers[0].api_key, "saved-key")
+    def test_youtube_only_setting_disables_listenbrainz(self) -> None:
+        with patch.dict(os.environ, {"YOUTUBE_CLI_RECOMMENDER": "youtube"}, clear=True):
+            self.assertEqual(build_recommendation_providers(verbose=False), [])
 
 
 if __name__ == "__main__":

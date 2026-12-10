@@ -103,7 +103,7 @@ class MixPrefetcher:
         produced = 0
         try:
             produced += self._prefetch_recommendations(seed)
-            if produced or self.playlist.qsize() >= self.playlist.max_size:
+            if self.stop_event.is_set() or self.playlist.qsize() >= self.playlist.max_size:
                 return produced
             for candidate_refs in self._candidate_batches(self.client.mix_candidates(seed)):
                 candidates = self._resolve_candidates(candidate_refs)
